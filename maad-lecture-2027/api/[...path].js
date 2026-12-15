@@ -1,12 +1,62 @@
 // Single serverless entry point for every /api/* route (Vercel, Node runtime).
 const crypto = require('crypto');
-const { createClient } = require('@supabase/supabase-js');
 const QRCode = require('qrcode');
 const { FEES, WORKSHOP_CAP, publicEvent } = require('./_config');
+const { db, q, x, normReg, normAtt } = require('./_db');
 
 const env = process.env;
-let _sb;
-const sb = () => (_sb ||= createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } }));
+
+// ───────────────────────── data access ─────────────────────────
+async function regWithAttendees(id) {
+  const [r] = await q('SELECT * FROM lec_registrations WHERE id = ?', [id]);
+  if (!r) return null;
+  const reg = normReg(r);
+  reg.attendees = (await q('SELECT * FROM lec_attendees WHERE registration_id = ? ORDER BY id', [id])).map(normAtt);
+  return reg;
+}
+async function seatsTaken() {
+  const [r] = await q(`SELECT COUNT(*) AS n FROM lec_registrations
+    WHERE package_type = 'LECTURE_WORKSHOP' AND COALESCE(receipt_status,'') <> 'REJECTED'
+      AND (paid = 1 OR payment_method = 'MANUAL_RECEIPT' OR registered_at > NOW() - INTERVAL 60 MINUTE)`);
+  return Number(r.n);
+}
+// Inserts registration + attendee atomically; enforces the workshop cap under a named lock.
+async function createRegistration(reg, att) {
+  const conn = await db().getConnection();
+  let locked = false;
+  try {
+    if (reg.package_type === 'LECTURE_WORKSHOP') {
+      const [[l]] = await conn.query("SELECT GET_LOCK('maad_workshop_seats', 8) AS ok");
+      if (l.ok !== 1) throw new Error('LOCK_TIMEOUT');
+      locked = true;
+      const [[c]] = await conn.query(`SELECT COUNT(*) AS n FROM lec_registrations
+        WHERE package_type = 'LECTURE_WORKSHOP' AND COALESCE(receipt_status,'') <> 'REJECTED'
+          AND (paid = 1 OR payment_method = 'MANUAL_RECEIPT' OR registered_at > NOW() - INTERVAL 60 MINUTE)`);
+      if (Number(c.n) >= WORKSHOP_CAP) throw new Error('WORKSHOP_FULL');
+    }
+    await conn.beginTransaction();
+    await conn.query(`INSERT INTO lec_registrations
+      (id, category, package_type, membership, category_label, pax_count, total_amount, payment_method, paid,
+       receipt_data, receipt_mime, receipt_filename, receipt_status, consent_tnc, consent_pdpa)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [reg.id, reg.category, reg.package_type, reg.membership, reg.category_label, reg.pax_count, reg.total_amount,
+       reg.payment_method, reg.paid ? 1 : 0, reg.receipt_data, reg.receipt_mime, reg.receipt_filename,
+       reg.receipt_status, reg.consent_tnc ? 1 : 0, reg.consent_pdpa ? 1 : 0]);
+    await conn.query(`INSERT INTO lec_attendees
+      (registration_id, is_primary, title, full_name, email, phone_mobile, phone_office, institution,
+       address_practice, mdc_no, food_preference, qr_hash)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [reg.id, att.is_primary ? 1 : 0, att.title, att.full_name, att.email, att.phone_mobile, att.phone_office,
+       att.institution, att.address_practice, att.mdc_no, att.food_preference, att.qr_hash]);
+    await conn.commit();
+  } catch (e) {
+    try { await conn.rollback(); } catch (_) {}
+    throw e;
+  } finally {
+    if (locked) { try { await conn.query("SELECT RELEASE_LOCK('maad_workshop_seats')"); } catch (_) {} }
+    conn.release();
+  }
+}
 
 // ───────────────────────── helpers ─────────────────────────
 const send = (res, code, body) => res.status(code).json(body);
@@ -50,7 +100,7 @@ const shell = body => `<div style="font-family:Arial,sans-serif;max-width:560px;
   <p style="font-size:12px;color:#6f5f66;margin-top:22px">Under the Prostheses: Fixed and Removable · Saturday, 9 January 2027 · Wisma MDA, Petaling Jaya</p></div></div>`;
 
 async function sendTickets(regId) {
-  const { data: reg } = await sb().from('registrations').select('*, attendees(*)').eq('id', regId).single();
+  const reg = await regWithAttendees(regId);
   if (!reg) return;
   for (const a of reg.attendees) await sendTicketEmail(reg, a);
 }
@@ -102,18 +152,15 @@ function verifyBillplzSignature(p) {
 
 // Marks paid exactly once; returns true if this call changed it.
 async function markPaid(regId) {
-  const { data } = await sb().from('registrations')
-    .update({ paid: true, paid_at: new Date().toISOString() })
-    .eq('id', regId).eq('paid', false).select('id');
-  return !!(data && data.length);
+  const r = await x('UPDATE lec_registrations SET paid = 1, paid_at = NOW() WHERE id = ? AND paid = 0', [regId]);
+  return r.affectedRows === 1;
 }
 
 // ───────────────────────── route handlers ─────────────────────────
 async function getEvent(req, res) {
   let seatsLeft = null;
   try {
-    const { data } = await sb().rpc('workshop_seats_taken');
-    if (typeof data === 'number') seatsLeft = Math.max(0, WORKSHOP_CAP - data);
+    seatsLeft = Math.max(0, WORKSHOP_CAP - (await seatsTaken()));
   } catch (e) { /* leave null */ }
   send(res, 200, { ...publicEvent(), seatsLeft });
 }
@@ -170,8 +217,9 @@ async function register(req, res) {
     consent_tnc: true, consent_pdpa: true,
   };
 
-  const { error } = await sb().rpc('create_registration', { p_reg: reg, p_att: [att] });
-  if (error) {
+  try {
+    await createRegistration(reg, att);
+  } catch (error) {
     if (/WORKSHOP_FULL/.test(error.message)) {
       return send(res, 409, { error: 'The hands-on workshop is full. Please choose the Lecture package.' });
     }
@@ -182,11 +230,11 @@ async function register(req, res) {
   if (reg.payment_method === 'BILLPLZ') {
     try {
       const bill = await createBill(reg, att);
-      await sb().from('registrations').update({ bill_id: bill.id, bill_url: bill.url }).eq('id', reg.id);
+      await x('UPDATE lec_registrations SET bill_id = ?, bill_url = ? WHERE id = ?', [bill.id, bill.url, reg.id]);
       return send(res, 201, { id: reg.id, billUrl: bill.url, message: 'Redirecting to the payment page…' });
     } catch (e) {
       console.error(e);
-      await sb().from('registrations').delete().eq('id', reg.id); // release the seat
+      await x('DELETE FROM lec_registrations WHERE id = ?', [reg.id]); // release the seat
       const msg = /NOT_CONFIGURED/.test(e.message)
         ? 'Online payment is not available right now. Please use bank transfer.'
         : 'Could not create the payment bill. Please try again or use bank transfer.';
@@ -206,20 +254,23 @@ async function register(req, res) {
 async function billplzCallback(req, res) {
   const p = req.body || {};
   if (!verifyBillplzSignature(p)) return send(res, 401, { error: 'Bad signature' });
-  const { data: reg } = await sb().from('registrations').select('id').eq('bill_id', p.id).maybeSingle();
+  const [reg] = await q('SELECT id FROM lec_registrations WHERE bill_id = ?', [String(p.id || '')]);
   if (reg && String(p.paid) === 'true' && (await markPaid(reg.id))) await sendTickets(reg.id);
   send(res, 200, { ok: true });
 }
 
 async function listParticipants(req, res) {
-  const cols = 'id,category,package_type,membership,category_label,pax_count,total_amount,payment_method,paid,paid_at,bill_id,bill_url,receipt_filename,receipt_mime,receipt_status,registered_at,attendees(*)';
-  const { data, error } = await sb().from('registrations').select(cols).order('registered_at', { ascending: false });
-  if (error) return send(res, 500, { error: error.message });
-  send(res, 200, data.map(r => ({ ...r, status: statusOf(r), has_receipt: !!r.receipt_filename })));
+  const regs = await q(`SELECT id, category, package_type, membership, category_label, pax_count, total_amount,
+    payment_method, paid, paid_at, bill_id, bill_url, receipt_filename, receipt_mime, receipt_status, registered_at
+    FROM lec_registrations ORDER BY registered_at DESC`);
+  const atts = (await q('SELECT * FROM lec_attendees ORDER BY id')).map(normAtt);
+  const by = {};
+  for (const a of atts) (by[a.registration_id] ||= []).push(a);
+  send(res, 200, regs.map(normReg).map(r => ({ ...r, attendees: by[r.id] || [], status: statusOf(r), has_receipt: !!r.receipt_filename })));
 }
 
 async function getReceipt(req, res, id) {
-  const { data } = await sb().from('registrations').select('receipt_data,receipt_mime,receipt_filename').eq('id', id).maybeSingle();
+  const [data] = await q('SELECT receipt_data, receipt_mime, receipt_filename FROM lec_registrations WHERE id = ?', [id]);
   if (!data || !data.receipt_data) return send(res, 404, { error: 'No receipt on file.' });
   res.setHeader('Content-Type', data.receipt_mime);
   res.setHeader('Content-Disposition', `inline; filename="${String(data.receipt_filename).replace(/[^\w.\-]/g, '_')}"`);
@@ -228,22 +279,22 @@ async function getReceipt(req, res, id) {
 
 async function reviewReceipt(req, res, id) {
   const approve = !!(req.body && req.body.approved);
-  const { data: reg } = await sb().from('registrations').select('id,payment_method,paid').eq('id', id).maybeSingle();
+  const [reg] = await q('SELECT id, payment_method, paid FROM lec_registrations WHERE id = ?', [id]);
   if (!reg || reg.payment_method !== 'MANUAL_RECEIPT') return send(res, 404, { error: 'Manual receipt registration not found.' });
   if (approve) {
-    await sb().from('registrations').update({ receipt_status: 'APPROVED' }).eq('id', id);
+    await x("UPDATE lec_registrations SET receipt_status = 'APPROVED' WHERE id = ?", [id]);
     if (await markPaid(id)) await sendTickets(id);
     return send(res, 200, { ok: true, status: 'PAID' });
   }
-  await sb().from('registrations').update({ receipt_status: 'REJECTED', paid: false, paid_at: null }).eq('id', id);
-  const { data: a } = await sb().from('attendees').select('email,full_name,title').eq('registration_id', id).eq('is_primary', true).maybeSingle();
+  await x("UPDATE lec_registrations SET receipt_status = 'REJECTED', paid = 0, paid_at = NULL WHERE id = ?", [id]);
+  const [a] = await q('SELECT email, full_name, title FROM lec_attendees WHERE registration_id = ? AND is_primary = 1 LIMIT 1', [id]);
   if (a) await sendMail({ to: a.email, subject: `MAAD Lecture Series 2027 — payment slip not accepted (${id})`,
     html: shell(`<p>Dear ${esc(a.title)} ${esc(a.full_name)}, we could not verify the payment slip for registration <b>${esc(id)}</b>. Please contact the organisers${env.CONTACT_EMAIL ? ' at ' + esc(env.CONTACT_EMAIL) : ''}.</p>`) });
   send(res, 200, { ok: true, status: 'REJECTED' });
 }
 
 async function verifyPayment(req, res, id) {
-  const { data: reg } = await sb().from('registrations').select('id,bill_id,paid,payment_method').eq('id', id).maybeSingle();
+  const [reg] = await q('SELECT id, bill_id, paid, payment_method FROM lec_registrations WHERE id = ?', [id]);
   if (!reg || reg.payment_method !== 'BILLPLZ' || !reg.bill_id) return send(res, 404, { error: 'No Billplz bill for this registration.' });
   if (reg.paid) return send(res, 200, { paid: true, changed: false });
   const r = await fetch(`${billplzBase()}/bills/${reg.bill_id}`, { headers: { Authorization: billplzAuth() } });
@@ -255,19 +306,23 @@ async function verifyPayment(req, res, id) {
 }
 
 async function resendTicket(req, res, attendeeId) {
-  const { data: a } = await sb().from('attendees').select('*, registrations(*)').eq('id', attendeeId).maybeSingle();
-  if (!a) return send(res, 404, { error: 'Attendee not found.' });
-  if (!a.registrations.paid) return send(res, 409, { error: 'Registration is not paid yet.' });
-  const r = await sendTicketEmail(a.registrations, a);
+  const [row] = await q('SELECT * FROM lec_attendees WHERE id = ?', [Number(attendeeId) || 0]);
+  if (!row) return send(res, 404, { error: 'Attendee not found.' });
+  const a = normAtt(row);
+  const [rg] = await q('SELECT * FROM lec_registrations WHERE id = ?', [a.registration_id]);
+  const reg = normReg(rg);
+  if (!reg.paid) return send(res, 409, { error: 'Registration is not paid yet.' });
+  const r = await sendTicketEmail(reg, a);
   send(res, r.skipped ? 503 : 200, r.skipped ? { error: 'Email is not configured (RESEND_API_KEY).' } : { ok: true });
 }
 
 async function remind(req, res) {
   if (!env.RESEND_API_KEY) return send(res, 503, { error: 'Email is not configured (RESEND_API_KEY).' });
-  const { data } = await sb().from('attendees').select('email,full_name,title,registrations!inner(paid,package_type)').eq('registrations.paid', true);
+  const data = await q(`SELECT a.email, a.full_name, a.title, r.package_type FROM lec_attendees a
+    JOIN lec_registrations r ON r.id = a.registration_id WHERE r.paid = 1`);
   let sent = 0;
   for (const a of data || []) {
-    const ws = a.registrations.package_type === 'LECTURE_WORKSHOP' ? '<p>Please arrive by 9.00 am; the hands-on workshop starts at 1.15 pm.</p>' : '<p>Registration opens at 9.00 am.</p>';
+    const ws = a.package_type === 'LECTURE_WORKSHOP' ? '<p>Please arrive by 9.00 am; the hands-on workshop starts at 1.15 pm.</p>' : '<p>Registration opens at 9.00 am.</p>';
     const r = await sendMail({ to: a.email, subject: 'Reminder — MAAD Lecture Series 2027, Saturday 9 January',
       html: shell(`<p>Dear ${esc(a.title)} ${esc(a.full_name)},</p><p>This is a reminder that <b>Under the Prostheses: Fixed and Removable</b> takes place on <b>Saturday, 9 January 2027</b> at Wisma MDA, Petaling Jaya. Please bring the QR ticket from your confirmation email.</p>${ws}`) });
     if (r.ok) sent++;
@@ -277,24 +332,23 @@ async function remind(req, res) {
 
 async function checkIn(req, res, attendeeId) {
   const on = !!(req.body && req.body.checkedIn);
-  const { data: a } = await sb().from('attendees').select('id, registrations(paid)').eq('id', attendeeId).maybeSingle();
+  const [a] = await q(`SELECT a.id, r.paid FROM lec_attendees a JOIN lec_registrations r ON r.id = a.registration_id
+    WHERE a.id = ?`, [Number(attendeeId) || 0]);
   if (!a) return send(res, 404, { error: 'Attendee not found.' });
-  if (on && !a.registrations.paid) return send(res, 409, { error: 'Registration is not paid yet.' });
-  const { error } = await sb().from('attendees').update({ checked_in: on, ci_at: on ? new Date().toISOString() : null }).eq('id', attendeeId);
-  if (error) return send(res, 500, { error: error.message });
+  if (on && !a.paid) return send(res, 409, { error: 'Registration is not paid yet.' });
+  await x('UPDATE lec_attendees SET checked_in = ?, ci_at = ? WHERE id = ?', [on ? 1 : 0, on ? new Date() : null, a.id]);
   send(res, 200, { ok: true });
 }
 
 async function deleteRegistration(req, res, id) {
-  const { error } = await sb().from('registrations').delete().eq('id', id);
-  if (error) return send(res, 500, { error: error.message });
+  await x('DELETE FROM lec_registrations WHERE id = ?', [id]);
   send(res, 200, { ok: true });
 }
 
 // ───────────────────────── router ─────────────────────────
 module.exports = async function handler(req, res) {
   try {
-    if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) return send(res, 500, { error: 'Server is not configured (Supabase env vars).' });
+    if (!env.DB_USER || !env.DB_NAME) return send(res, 500, { error: 'Server is not configured (DB_* env vars).' });
     const seg = new URL(req.url, 'http://x').pathname.replace(/^\/api\/?/, '').split('/').filter(Boolean);
     const m = req.method;
     const [a, b, c] = seg;
