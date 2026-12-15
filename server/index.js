@@ -63,6 +63,14 @@ app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, '../registration.html'));
 });
 
+// Event page at /{4-digit code}, e.g. https://events.maad.com.my/4821
+// Set EVENT_CODE to change the code. Any other 4-digit path falls through to 404.
+const EVENT_CODE = String(process.env.EVENT_CODE || '4821').trim();
+app.get(/^\/(\d{4})\/?$/, (req, res, next) => {
+  if (req.params[0] !== EVENT_CODE) return next();
+  res.sendFile(path.join(__dirname, '../registration.html'));
+});
+
 app.get('/payment-success', (req, res) => {
   res.sendFile(path.join(__dirname, '../payment-success.html'));
 });
