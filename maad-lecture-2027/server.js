@@ -29,7 +29,7 @@ http.createServer(async (req, res) => {
     res.send = b => res.end(b);
     return handler(req, res);
   }
-  const CODE = (process.env.EVENT_CODE || '2027').trim();
+  const CODE = (process.env.EVENT_CODE || '4821').trim();
   const m = pathname.match(/^\/(\d{4})(\/?)$/);
   if (m) {                                                        // /{4-digit code} is the event page
     if (m[1] !== CODE) { res.statusCode = 404; return res.end('Not found'); }

@@ -21,7 +21,7 @@ const FEES = {
 const WORKSHOP_CAP = 10; // used by the API when taking workshop seats
 
 // 4-digit code that forms the public URL: https://events.maad.com.my/{EVENT_CODE}
-const eventCode = () => (process.env.EVENT_CODE || '2027').trim();
+const eventCode = () => (process.env.EVENT_CODE || '4821').trim();
 
 function publicEvent() {
   const e = process.env;
