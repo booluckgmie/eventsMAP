@@ -29,7 +29,16 @@ http.createServer(async (req, res) => {
     res.send = b => res.end(b);
     return handler(req, res);
   }
-  let file = pathname === '/' ? '/index.html' : pathname;
+  const CODE = (process.env.EVENT_CODE || '2027').trim();
+  const m = pathname.match(/^\/(\d{4})(\/?)$/);
+  if (m) {                                                        // /{4-digit code} is the event page
+    if (m[1] !== CODE) { res.statusCode = 404; return res.end('Not found'); }
+    if (m[2]) { res.statusCode = 301; res.setHeader('Location', '/' + CODE + (new URL(req.url, 'http://x').search)); return res.end(); }
+    res.setHeader('Content-Type', TYPES['.html']);
+    return fs.createReadStream(path.join(PUB, 'index.html')).pipe(res);
+  }
+  if (pathname === '/' || pathname === '/index.html') { res.statusCode = 404; return res.end('Not found'); }
+  let file = pathname;
   if (!path.extname(file)) file += '.html';                       // /admin -> admin.html
   const full = path.normalize(path.join(PUB, file));
   if (!full.startsWith(PUB) || !fs.existsSync(full) || !fs.statSync(full).isFile()) { res.statusCode = 404; return res.end('Not found'); }

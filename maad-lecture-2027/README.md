@@ -26,7 +26,10 @@ server.js              Standalone Node server for cPanel hosting (not used on Ve
 ## 3. Billplz (MAAD's own account)
 Use MAAD's Billplz account, not the MAP/JSC one, so payments settle to MAAD's bank. Create a collection, then set `BILLPLZ_API_KEY`, `BILLPLZ_COLLECTION_ID` and `BILLPLZ_XSIGNATURE_KEY` (steps are in `.env.example`). Test on the sandbox base URL first. The callback URL is sent with each bill as `SITE_URL/api/billplz/callback`.
 
-## 4. Other
+## 4. Event URL
+The event page is `SITE_URL/{EVENT_CODE}`, for example `https://events.maad.com.my/2027`. Set `EVENT_CODE` to any 4 digits. With `server.js` the root `/` and any other code return 404. The admin stays at `/admin`. On Vercel any 4-digit path shows the page (the rewrite cannot read the env variable), so use `server.js` if the code must be enforced.
+
+## 5. Other
 Resend: verify the sender domain used in `EVENT_FROM_EMAIL`. Open `/admin` and enter `ADMIN_KEY`.
 
 ## How it behaves

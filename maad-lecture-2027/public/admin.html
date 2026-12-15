@@ -77,7 +77,7 @@ tr:hover td{background:#fdf9f6}
 <header style="background:var(--cream);border-bottom:1px solid var(--line)">
   <div class="wrap hd">
     <div class="logo"><b>MAAD</b><span>Operations / Lecture Series 2027</span></div>
-    <div style="display:flex;gap:8px"><a class="btn btn-o btn-s" href="index.html">Public site</a><button class="btn btn-o btn-s" id="signout">Sign out</button></div>
+    <div style="display:flex;gap:8px"><a class="btn btn-o btn-s" id="publink" href="index.html">Public site</a><button class="btn btn-o btn-s" id="signout">Sign out</button></div>
   </div>
 </header>
 
@@ -364,6 +364,7 @@ const ok=m=>DEMO||confirm(m);
   try{
     const r=await fetch('api/event',{headers:{accept:'application/json'}});
     if(!r.ok||!/json/.test(r.headers.get('content-type')||''))throw 0;
+    try{const ev=await r.json();if(ev.path)$('publink').href=ev.path}catch(_){}
   }catch(e){DEMO=true;$('demobanner').classList.remove('hide');REGS=demoData();render();return}
   KEY=store.get();
   if(!KEY){KEY=askKey();if(KEY)store.set(KEY)}

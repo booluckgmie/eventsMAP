@@ -1,5 +1,7 @@
 {
   "cleanUrls": true,
+  "trailingSlash": false,
+  "rewrites": [ { "source": "/:code(\\d{4})", "destination": "/index.html" } ],
   "headers": [
     { "source": "/admin(.html)?", "headers": [
       { "key": "X-Robots-Tag", "value": "noindex, nofollow" },

@@ -18,11 +18,15 @@ const FEES = {
   },
 };
 
-const WORKSHOP_CAP = 10; // keep in sync with create_registration() in schema.sql
+const WORKSHOP_CAP = 10; // used by the API when taking workshop seats
+
+// 4-digit code that forms the public URL: https://events.maad.com.my/{EVENT_CODE}
+const eventCode = () => (process.env.EVENT_CODE || '2027').trim();
 
 function publicEvent() {
   const e = process.env;
   return {
+    path: '/' + eventCode(),
     shortName: 'MAAD 2027',
     name: 'Under the Prostheses: Fixed and Removable',
     date: 'Saturday, 9 January 2027',
@@ -41,4 +45,4 @@ function publicEvent() {
   };
 }
 
-module.exports = { FEES, WORKSHOP_CAP, publicEvent };
+module.exports = { FEES, WORKSHOP_CAP, publicEvent, eventCode };

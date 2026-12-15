@@ -1,7 +1,7 @@
 // Single serverless entry point for every /api/* route (Vercel, Node runtime).
 const crypto = require('crypto');
 const QRCode = require('qrcode');
-const { FEES, WORKSHOP_CAP, publicEvent } = require('./_config');
+const { FEES, WORKSHOP_CAP, publicEvent, eventCode } = require('./_config');
 const { db, q, x, normReg, normAtt } = require('./_db');
 
 const env = process.env;
@@ -132,7 +132,7 @@ async function createBill(reg, att) {
     amount: String(Math.round(reg.total_amount * 100)),
     description: `MAAD Lecture Series 2027 — ${PKG_LABEL[reg.package_type]}`.slice(0, 200),
     callback_url: siteUrl() + '/api/billplz/callback',
-    redirect_url: siteUrl() + '/?ref=' + reg.id,
+    redirect_url: siteUrl() + '/' + eventCode() + '?ref=' + reg.id,
     reference_1_label: 'Ref', reference_1: reg.id,
   });
   if (att.phone_mobile) body.set('mobile', att.phone_mobile.replace(/[^\d+]/g, ''));
